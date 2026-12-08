@@ -595,7 +595,7 @@ object SongSpotter {
         }
 
       /** the level in a line like "Lv14+" or "LV 13", as "14+" or "13" */
-      private val LEVEL = Regex("(?i)L[vV]\\.?\\s*(1[0-5]|[1-9])\\s*([+＋])?")
+      private val LEVEL = Regex("(?i)L[vV]\\.?\\s*(1[0-5]|[1-9])(?!\\d)\\s*([+＋])?")
 
       private fun levelIn(text: String): String? =
         LEVEL.find(text)?.let { it.groupValues[1] + if (it.groupValues[2].isEmpty()) "" else "+" }
