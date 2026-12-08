@@ -2,17 +2,12 @@ package com.teamcarol.live
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.RectF
+import android.graphics.BitmapFactory
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.TextUtils
-import android.text.TextPaint
 import android.util.Log
-import androidx.core.content.ContextCompat
-import androidx.core.content.res.ResourcesCompat
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -58,6 +53,10 @@ object SongSpotter {
    *   fetched once a day, which brings songs added after the app was built.
    */
   private const val TITLES_ASSET = "song_titles.txt"
+  /** jacket file and levels per title, for the card on the stream (same source as the titles) */
+  private const val CARDS_ASSET = "song_cards.tsv"
+  private const val JACKET_DIR = "jackets"
+  private const val JACKET_MAX_BYTES = 2 * 1024 * 1024
   private const val TITLES_URL = "https://maimai.team-carol.com/api/aliases"
   private const val TITLES_FILE = "song_titles_online.txt"
   private const val TITLES_MAX_AGE_MS = 24 * 60 * 60 * 1000L
@@ -74,6 +73,8 @@ object SongSpotter {
 
   private val ui = Handler(Looper.getMainLooper())
   private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "song-spotter").apply { isDaemon = true } }
+  /** jackets come over the network, which must not hold up the reading */
+  private val fetcher = Executors.newSingleThreadExecutor { r -> Thread(r, "song-jacket").apply { isDaemon = true } }
   private var recognizer: TextRecognizer? = null
 
   var status = Status.OFF
@@ -82,6 +83,17 @@ object SongSpotter {
   /** the song on screen now */
   var title: String? = null
     private set
+
+  /** difficulty of the song on screen, and the level as it was read next to it ("14", "13+"), when they were seen */
+  var difficulty: SongCard.Difficulty? = null
+    private set
+  private var seenLevel: String? = null
+
+  /**
+   * While true (the live screen's 조정 is open) an example card is shown when there is no song, so that the
+   * position and size can be seen while they are changed.
+   */
+  var sample = false
 
   /** what the last read made of the picture, shown on the phone while this is an experiment */
   var lastRead: String? = null
@@ -100,6 +112,7 @@ object SongSpotter {
   val history: List<Found> get() = found
 
   @Volatile private var titles: TitleIndex? = null
+  @Volatile private var cards: SongCard.Table? = null
   private var loading = false
   private var startedAt = 0L
   private var nextReadAt = 0L
@@ -107,6 +120,14 @@ object SongSpotter {
   private var pending: String? = null
   private var misses = 0
   private var overlayFor: String? = null
+  /** where our own card sits in the picture (pixels of the frame), so that it is not read as part of the screen */
+  @Volatile private var cardRect: Rect? = null
+  /** where the play panel was last seen, to warn when the card is put over it */
+  private var panelBox: Rect? = null
+  private var jacket: Bitmap? = null
+  /** jacket file the [jacket] is of, or the one being fetched */
+  private var jacketOf: String? = null
+  private val jacketFailed = HashSet<String>()
 
   // ------------------------------------------------------------------ lifecycle (main thread)
 
@@ -115,6 +136,8 @@ object SongSpotter {
     val app = context.applicationContext
     if (!settings.songSpotting || !active) {
       if (status != Status.OFF) stop()
+      // idle: only the example card of the live screen's 조정 may be up
+      runCatching { syncOverlay(app, settings) }
       return
     }
     try {
@@ -126,6 +149,7 @@ object SongSpotter {
         return
       }
       status = Status.WATCHING
+      wantJacket(app)
       syncOverlay(app, settings)
       val now = SystemClock.elapsedRealtime()
       if (readSince != 0L) {
@@ -144,9 +168,11 @@ object SongSpotter {
 
   private fun start(app: Context) {
     found.clear()
-    title = null
+    setSong(null)
     pending = null
     lastRead = null
+    panelBox = null
+    jacketFailed.clear()
     misses = 0
     readSince = 0L
     nextReadAt = 0L
@@ -168,6 +194,10 @@ object SongSpotter {
       loading = true
       worker.execute {
         var note: String? = null
+        // without the card data the card still shows the title and the difficulty
+        cards = runCatching { SongCard.Table(app.assets.open(CARDS_ASSET).bufferedReader().use { it.readLines() }) }
+          .onFailure { Log.w(TAG, "no card data", it) }
+          .getOrNull()
         val loaded = runCatching { loadTitles(app) { note = it } }
           .onFailure {
             Log.w(TAG, "titles failed", it)
@@ -191,12 +221,26 @@ object SongSpotter {
 
   private fun stop() {
     status = Status.OFF
-    title = null
+    setSong(null)
     pending = null
     lastRead = null
     readSince = 0L
+  }
+
+  /** [LiveSession] built a new pipeline: the card that was in the old one's picture is gone with it */
+  fun pipelineReplaced() {
     overlayFor = null
-    runCatching { LiveSession.setSongOverlay(null, 0f, 0f, 0f, 0f) }
+    cardRect = null
+  }
+
+  /** a new song on screen (or none): what was read about the last one goes with it */
+  private fun setSong(next: String?) {
+    if (next == title) return
+    title = next
+    difficulty = null
+    seenLevel = null
+    jacket = null
+    jacketOf = null
   }
 
   // ------------------------------------------------------------------ one read (worker thread)
@@ -213,8 +257,14 @@ object SongSpotter {
       enlarged = Bitmap.createScaledBitmap(region, region.width * ENLARGE, region.height * ENLARGE, true)
       val client = recognizer ?: return
       val text = Tasks.await(client.process(InputImage.fromBitmap(enlarged, 0)), 6, TimeUnit.SECONDS)
+      // our own card is in the picture too: its title and difficulty are not the screen's
+      val own = cardRect
       val seen = text.textBlocks.flatMap { block ->
-        block.lines.mapNotNull { line -> line.boundingBox?.let { SeenLine(line.text, it.left, it.top, it.right, it.bottom) } }
+        block.lines.mapNotNull { line ->
+          val box = line.boundingBox ?: return@mapNotNull null
+          if (own != null && own.contains(box.centerX() / ENLARGE, box.centerY() / ENLARGE)) return@mapNotNull null
+          SeenLine(line.text, box.left, box.top, box.right, box.bottom)
+        }
       }
       reading = index.read(seen)
     } catch (e: Exception) {
@@ -238,15 +288,17 @@ object SongSpotter {
       else -> "\"${match.line.take(24)}\" → ${match.title.take(24)} ${(match.score * 100).toInt()}%" +
         if (match.accepted) "" else " (불확실)"
     }
+    reading.panel?.let { panelBox = Rect(it.left / ENLARGE, it.top / ENLARGE, it.right / ENLARGE, it.bottom / ENLARGE) }
     val hit = match?.takeIf { it.accepted }?.title
     if (hit == null) {
       pending = null
-      if (++misses >= MISSES_TO_CLEAR) title = null
+      if (++misses >= MISSES_TO_CLEAR) setSong(null)
       return
     }
     misses = 0
     if (hit == title) {
       pending = null
+      noteChart(reading)
       return
     }
     if (hit != pending) {
@@ -256,56 +308,89 @@ object SongSpotter {
       return
     }
     pending = null
-    title = hit
+    setSong(hit)
+    noteChart(reading)
     if (found.lastOrNull()?.title != hit) found.add(Found(SystemClock.elapsedRealtime() - startedAt, hit))
+  }
+
+  /** difficulty and level of the song on screen, kept once seen (a later read may miss them) */
+  private fun noteChart(reading: Reading) {
+    reading.difficulty?.let { difficulty = it }
+    reading.level?.let { seenLevel = it }
   }
 
   // ------------------------------------------------------------------ overlay on the stream
 
+  /** Puts the card for the song on screen into the picture, moves it, or takes it away: whatever differs from what is up. */
   private fun syncOverlay(app: Context, settings: StreamSettings) {
-    val wanted = if (settings.songOverlay) title else null
-    if (wanted == overlayFor) return
-    overlayFor = wanted
-    if (wanted == null) {
-      LiveSession.setSongOverlay(null, 0f, 0f, 0f, 0f)
-      return
+    val current = title
+    val info = when {
+      !settings.songSpotting || !settings.songOverlay -> null
+      current != null -> cards?.info(current, difficulty, seenLevel) ?: SongCard.Info(current, difficulty, null, null)
+      sample -> SAMPLE
+      else -> null
     }
     val frameW = LiveSession.frameWidth
     val frameH = LiveSession.frameHeight
-    if (frameW <= 0 || frameH <= 0) return
-    val card = renderCard(app, wanted, frameW)
+    val art = if (current != null) jacket else null
+    val wanted = info?.let {
+      listOf(it, art != null, settings.songCardTop, settings.songCardSide, settings.songCardSize, frameW, frameH).joinToString("|")
+    }
+    if (wanted == overlayFor) return
+    overlayFor = wanted
+    if (info == null || frameW <= 0 || frameH <= 0) {
+      cardRect = null
+      LiveSession.setSongOverlay(null, 0f, 0f, 0f, 0f)
+      return
+    }
+    // sized by the short side, so the card is as large in a portrait picture as in a landscape one
+    val width = (minOf(frameW, frameH) * settings.songCardSize.fraction).toInt().coerceAtMost(frameW)
+    val card = SongCard.render(app, info, art, width)
     val w = card.width * 100f / frameW
     val h = card.height * 100f / frameH
-    // bottom-left, clear of the part of the picture that is read
-    LiveSession.setSongOverlay(card, 3f, 100f - h - 4f, w, h)
+    val x = when (settings.songCardSide) {
+      CardSide.LEFT -> CARD_MARGIN_X
+      CardSide.CENTER -> (100f - w) / 2f
+      CardSide.RIGHT -> 100f - w - CARD_MARGIN_X
+    }.coerceAtLeast(0f)
+    val y = if (settings.songCardTop) CARD_MARGIN_Y else 100f - h - CARD_MARGIN_Y
+    val left = (x * frameW / 100f).toInt()
+    val top = (y * frameH / 100f).toInt()
+    cardRect = Rect(left, top, left + card.width, top + card.height)
+    LiveSession.setSongOverlay(card, x, y, w, h)
   }
 
-  /** the title on a dark rounded plate with an accent bar, sized for a frame [frameW] wide */
-  private fun renderCard(app: Context, text: String, frameW: Int): Bitmap {
-    val size = frameW * 0.036f
-    val pad = frameW * 0.02f
-    val bar = frameW * 0.008f
-    val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-      textSize = size
-      color = ContextCompat.getColor(app, R.color.crl_ink)
-      typeface = runCatching { ResourcesCompat.getFont(app, R.font.pretendard_bold) }.getOrNull()
+  /** percent of the picture between the card and its edge */
+  private const val CARD_MARGIN_X = 2.5f
+  private const val CARD_MARGIN_Y = 4f
+  private val SAMPLE = SongCard.Info("곡 카드 위치 보기", SongCard.Difficulty.MASTER, SongCard.Kind.DX, "14")
+
+  /** Asks for the jacket of the song on screen, once: from the phone's cache, else through the server. */
+  private fun wantJacket(app: Context) {
+    val current = title ?: return
+    val image = cards?.image(current) ?: return
+    if (image == jacketOf || image in jacketFailed) return
+    jacketOf = image
+    jacket = null
+    val paired = UploadConfig.paired(app)
+    fetcher.execute {
+      val loaded = runCatching {
+        val file = File(File(app.cacheDir, JACKET_DIR).apply { mkdirs() }, "$image.png")
+        if (!file.exists() || file.length() == 0L) {
+          // the server relays the game's jacket images; without pairing there is nowhere to ask
+          val p = paired ?: error("not paired")
+          file.writeBytes(Api.getBytes(p, "/api/device/maimai/img/Music/$image.png", JACKET_MAX_BYTES))
+        }
+        BitmapFactory.decodeFile(file.path) ?: run {
+          file.delete()
+          error("not an image")
+        }
+      }.onFailure { Log.w(TAG, "no jacket for $image", it) }.getOrNull()
+      ui.post {
+        if (loaded == null) jacketFailed.add(image)
+        else if (jacketOf == image) jacket = loaded
+      }
     }
-    val shown = TextUtils.ellipsize(text, paint, frameW * 0.72f, TextUtils.TruncateAt.END).toString()
-    val width = (bar + pad * 2 + paint.measureText(shown)).toInt().coerceAtLeast(1)
-    val height = (size * 1.9f).toInt().coerceAtLeast(1)
-    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bitmap)
-    val radius = height * 0.22f
-    val plate = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = ContextCompat.getColor(app, R.color.crl_canvas)
-      alpha = 225
-    }
-    canvas.drawRoundRect(RectF(0f, 0f, width.toFloat(), height.toFloat()), radius, radius, plate)
-    plate.color = ContextCompat.getColor(app, R.color.crl_accent)
-    canvas.drawRoundRect(RectF(pad * 0.5f, height * 0.24f, pad * 0.5f + bar, height * 0.76f), bar / 2, bar / 2, plate)
-    val metrics = paint.fontMetrics
-    canvas.drawText(shown, bar + pad * 1.2f, height / 2f - (metrics.ascent + metrics.descent) / 2f, paint)
-    return bitmap
   }
 
   // ------------------------------------------------------------------ what the phone shows
@@ -316,9 +401,17 @@ object SongSpotter {
     Status.LOADING_TITLES -> "곡 인식 · 곡 목록을 읽는 중입니다"
     Status.NO_TITLES -> "곡 인식 · " + (problem ?: "곡 목록이 없습니다")
     Status.FAILED -> "곡 인식 · " + (problem ?: "시작하지 못했습니다")
-    Status.WATCHING -> "곡 인식 · " + (title ?: "찾는 중") + " (곡 ${titleCount}개)" +
+    Status.WATCHING -> "곡 인식 · " + (title ?: "찾는 중") +
+      (difficulty?.let { " · ${it.label}" } ?: "") + " (곡 ${titleCount}개)" +
       (lastRead?.let { "\n$it" } ?: "") +
+      (if (coversPanel()) "\n곡 카드가 곡명 자리를 가립니다. 조정에서 위치를 옮겨 주세요" else "") +
       (problem?.let { "\n$it" } ?: "")
+  }
+
+  private fun coversPanel(): Boolean {
+    val card = cardRect ?: return false
+    val panel = panelBox ?: return false
+    return Rect.intersects(card, panel)
   }
 
   // ------------------------------------------------------------------ song titles (worker thread)
@@ -379,8 +472,18 @@ object SongSpotter {
     val centerY: Float get() = (top + bottom) / 2f
   }
 
-  /** what one read found: how many lines, whether the play panel was there, and the title in it if any */
-  class Reading(val lines: Int, val playScreen: Boolean, val match: Match?)
+  /**
+   * What one read found: how many lines, whether the play panel was there, and the title in it if any.
+   * With the panel come its difficulty, the level printed beside it when that was legible, and its box.
+   */
+  class Reading(
+    val lines: Int,
+    val playScreen: Boolean,
+    val match: Match?,
+    val difficulty: SongCard.Difficulty? = null,
+    val level: String? = null,
+    val panel: Rect? = null,
+  )
 
   /** song titles prepared for comparing with what was read */
   class TitleIndex(titles: List<String>) {
@@ -418,7 +521,11 @@ object SongSpotter {
           it.centerY > d.bottom - 0.25f * d.height && it.centerY < b.top + 0.25f * b.height &&
           it.centerX >= d.left - d.height
       }
-      return Reading(lines.size, true, best(inPanel.map { it.text }))
+      val panel = Rect(minOf(d.left, b.left), d.top, maxOf(d.right, b.right), b.bottom)
+      for (l in inPanel) panel.union(l.left, l.top, l.right, l.bottom)
+      // "Lv14+" is printed at the right end of the title bar; the difficulty line itself may carry it too
+      val level = (inPanel + d).firstNotNullOfOrNull { levelIn(it.text) }
+      return Reading(lines.size, true, best(inPanel.map { it.text }), difficultyOf(d.key), level, panel)
     }
 
     /** the line that looks most like a title, and whether that is sure enough to believe */
@@ -480,6 +587,18 @@ object SongSpotter {
 
       private fun isDifficulty(key: String): Boolean =
         DIFFICULTIES.any { (key.startsWith(it) && key.length <= it.length + 4) || similarity(key, it) >= 0.75f }
+
+      /** which difficulty a line that passed [isDifficulty] names ("master" is inside "remaster": the closest wins) */
+      private fun difficultyOf(key: String): SongCard.Difficulty? =
+        SongCard.Difficulty.entries.maxByOrNull { d ->
+          if (key.startsWith(d.key) && key.length <= d.key.length + 4) 2f - (key.length - d.key.length) * 0.01f else similarity(key, d.key)
+        }
+
+      /** the level in a line like "Lv14+" or "LV 13", as "14+" or "13" */
+      private val LEVEL = Regex("(?i)L[vV]\\.?\\s*(1[0-5]|[1-9])\\s*([+＋])?")
+
+      private fun levelIn(text: String): String? =
+        LEVEL.find(text)?.let { it.groupValues[1] + if (it.groupValues[2].isEmpty()) "" else "+" }
 
       private fun isAchievementLabel(key: String): Boolean = key.length >= 7 && similarity(key, "achievement") >= 0.7f
 

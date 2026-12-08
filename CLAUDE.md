@@ -27,8 +27,9 @@ web/      React 19 + Vite + @team-carol/design-system — 드라이브형 녹화
 | `SummaryActivity.kt` / `SettingsActivity.kt` | 결과 요약 화면 / 설정 화면 |
 | `Updates.kt` / `UpdateDialog.kt` | GitHub 최신 릴리스 확인(6시간 간격), 새 버전 안내 |
 | `GameActivity.kt` | 마이크 원음에서 초당 버튼 클릭 수를 셈 → 녹화별로 잘라 업로드 때 `analysis`로 보냄. `MicEffects`가 감지기 → 리미터 순서로 묶음 |
-| `ClickLimiter.kt` | 버튼 소리 줄이기 (끔/약/강). `tools/click-limiter.mjs`가 1:1 포트 |
-| `SongSpotter.kt` | 실험: 방송 중 위쪽 모니터의 곡명을 몇 초마다 읽음(ML Kit 일본어 모델, 폰 안에서만). 곡 목록(앱에 든 `assets/song_titles.txt` + 하루 한 번 받는 `maimai.team-carol.com/api/aliases`의 원제목)과 대조해 두 번 연속 같으면 확정. 플레이 판(난이도 글자 아래에 ACHIEVEMENT나 달성률)이 보일 때만, 그 사이에 있는 줄만 후보로 봄 (곡 선택 화면·칭호 오인식 방지). 안 되는 이유는 화면 정보 줄에 그대로 보여 줌. 화면은 `LiveSession.grabFrame`으로만 받고, 방송에 얹는 것도 `LiveSession.setSongOverlay`로만 함. 기본 꺼짐 |
+| `ClickLimiter.kt` | 버튼 소리 줄이기 (끔/약/강). `tools/click-limiter.mjs`가 고정 세기 처리의 1:1 포트. 항상 마이크 경로에 있고(`setLevel`로 방송 중 변경), 한 번도 켜지 않았으면 버퍼를 그대로 통과시킴 |
+| `SongSpotter.kt` | 실험: 방송 중 위쪽 모니터의 곡명을 몇 초마다 읽음(ML Kit 일본어 모델, 폰 안에서만). 곡 목록(앱에 든 `assets/song_titles.txt` + 하루 한 번 받는 `maimai.team-carol.com/api/aliases`의 원제목)과 대조해 두 번 연속 같으면 확정. 플레이 판(난이도 글자 아래에 ACHIEVEMENT나 달성률)이 보일 때만, 그 사이에 있는 줄만 후보로 봄 (곡 선택 화면·칭호 오인식 방지). 안 되는 이유는 화면 정보 줄에 그대로 보여 줌. 화면은 `LiveSession.grabFrame`으로만 받고, 방송에 얹는 것도 `LiveSession.setSongOverlay`로만 함. 얹은 카드도 받은 화면에 찍히므로 카드 영역(`cardRect`)의 글자는 버림. 기본 꺼짐 |
+| `SongCard.kt` | 방송에 얹는 곡 카드 그리기(웹 `shorts/card.ts` 간단 카드의 포트: 자켓, 난이도, ST/DX, 곡명, 레벨)와 곡 표(`assets/song_cards.tsv` → 자켓 파일, 레벨). ST/DX가 다 있는 곡은 화면에서 읽은 레벨로 가리고, 못 가리면 비움 |
 | `YouTubeChat.kt` | 방송 화면 유튜브 채팅. 서버 `/api/device/youtube/*`로 라이브 찾기·채팅 폴링. 화면이 보일 때만 돎. 앱이 만든 방송이면 `attach`로 받은 채팅 ID를 바로 씀(찾기 생략) |
 | `YouTubeAccount.kt` | 유튜브 계정 방식(`StreamMode.ACCOUNT`): 서버의 `/api/device/youtube/account`·`/broadcasts`·`/broadcasts/:id/end` 호출, 폼의 마지막 값, 방송 끝내기 작업(`EndBroadcastWorker`, 네트워크가 있을 때 재시도) |
 | `GoLiveActivity.kt` | 방송 시작 전 폼(프리셋·제목·설명·공개 범위). 방송을 만들어 `MainActivity`에 넘기기만 하고 카메라·인코더는 만지지 않음 |
@@ -97,6 +98,9 @@ CI(`.github/workflows/ci.yml`)는 PR과 main 푸시에서 android debug 빌드, 
 - maimai 기록은 `plays` 테이블(사용자별, `(played_at, track, title)`로 중복 없음). 녹화 상세 API가 녹화 시간 앞 5분~뒤 10분의 기록을 같이 내려줌
 - 유튜브 계정 방송: 앱은 `POST /api/device/youtube/broadcasts`(`{title, description?, privacy?, presetId?}`)의 응답 `{id, rtmpUrl, rtmpsUrl, key, liveChatId, watchUrl, thumbnail}`로 송출함. `YouTubeAccount.kt`와 같이 바꿈. 오류는 `{error: 코드, message: 한국어 문장}`이고 앱·웹은 `message`를 그대로 보여 줌
 - 방송은 `enableAutoStop: false`로 만듦(재연결해도 같은 방송). 그래서 끝내기는 앱(`LiveSession.streamEnded` → `EndBroadcastWorker`)과 서버(다음 방송을 만들 때 `youtube_broadcasts`에 남은 것 정리)가 책임짐. 둘 중 하나를 빼면 방송이 채널에 계속 떠 있게 됨
+- 방송 중에 바꿀 수 있는 설정은 `LiveSession.adjust`가 받는 것뿐(버튼 소리 세기, 곡 카드 표시·위치·크기). 파이프라인을 다시 만들어야 하는 설정을 여기에 넣지 않음. 설정 화면의 저장(`SettingsActivity.save`)은 곡 카드 위치·크기를 건드리지 않고 그대로 둠
+- 방송 곡 카드(`SongCard.kt`)의 모양은 웹 `shorts/card.ts` 간단 카드와 같이 바꿈. 영상에 얹는 그림이라 색은 `carol_tokens.xml`이 아니라 `SongCard.kt` 상수에 둠 (난이도 색은 디자인 시스템 game 토큰 값)
+- `assets/song_titles.txt`, `song_cards.tsv`는 `tools/build-song-data.mjs`가 만듦. 손으로 고치지 않음
 - 프리셋의 `{date}`는 앱이 바꿈(`YouTubeAccount.fillDate`). 웹 안내 문구(`YoutubePage`)와 같이 바꿈
 - 업로드 조각 크기는 서버(`PART_SIZE`)가 정해서 내려줌. 앱은 받은 `partSize`를 씀. `/api/device/*` 응답 모양을 바꾸면 `Uploads.kt`도 같이 고침
 - 이미 배포된 앱이 있으니 기기 API는 하위 호환을 유지함 (필드 추가는 OK, 이름 변경·삭제는 피함)
@@ -122,7 +126,7 @@ CI(`.github/workflows/ci.yml`)는 PR과 main 푸시에서 android debug 빌드, 
 - 기기 토큰은 서버에 sha256 해시로만 저장. 페어링은 앱이 만든 nonce가 돌아와야만 받아들임
 - 웹 API는 항상 로그인한 사용자 본인의 녹화만 돌려줌 (`user_id` 조건 빠뜨리지 않기). maimai 기록(`plays`)도 마찬가지
 - maimai DX NET 로그인 정보는 다루지 않음. 북마클릿은 사용자가 보고 있는 기록 페이지의 DOM과, 같은 사이트의 플레이어 데이터 페이지(프로필)만 읽고, 데이터는 URL fragment로 `/import`에 넘김. 읽는 범위를 넓히면 `MaimaiPage`의 안내 문구도 같이 고침
-- `/api/maimai/img/*`는 maimai DX NET 이미지 중계. 정해진 경로(`Music/`, `Icon/`, `playlog/`, `course/`, `class/`, `music_*`, `diff_*`의 png)만 통과시키고 로그인한 사용자만 씀. 아무 주소나 받아오게 넓히지 않음.
+- `/api/maimai/img/*`는 maimai DX NET 이미지 중계. 정해진 경로(`Music/`, `Icon/`, `playlog/`, `course/`, `class/`, `music_*`, `diff_*`의 png)만 통과시키고 로그인한 사용자만 씀. 아무 주소나 받아오게 넓히지 않음. 앱(기기 토큰)은 `/api/device/maimai/img/Music/*`로 자켓만 받음.
   게임 이미지는 레포에 넣지 않고 그때그때 받아옴
 
 ## 릴리스

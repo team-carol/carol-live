@@ -99,6 +99,9 @@ object LiveSession : ConnectChecker {
   /** the recognized song drawn into the picture (stream, recording and preview alike), when that is asked for */
   private var songOverlay: ImageFilterRender? = null
 
+  /** the limiter in the microphone path, kept so its strength can be changed while it runs */
+  private var clickLimiter: ClickLimiter? = null
+
   /** the account broadcast being pushed to; null with a stream key from settings */
   var broadcast: Broadcast? = null
     private set
@@ -171,6 +174,43 @@ object LiveSession : ConnectChecker {
     lockedRange = null
     // filters go with the pipeline
     songOverlay = null
+    SongSpotter.pipelineReplaced()
+    clickLimiter = null
+  }
+
+  // ------------------------------------------------------------------ changes that need no new pipeline
+
+  /**
+   * The settings that can change in the middle of a broadcast: how hard button clicks are pressed, and whether,
+   * where and how large the song card is. Applied and saved at once. Everything else needs [configure], which
+   * only works while idle.
+   */
+  fun adjust(
+    clickLimiter: ClickLimiter.Level = settings.clickLimiter,
+    songOverlay: Boolean = settings.songOverlay,
+    songCardTop: Boolean = settings.songCardTop,
+    songCardSide: CardSide = settings.songCardSide,
+    songCardSize: CardSize = settings.songCardSize,
+  ) {
+    val next = settings.copy(
+      clickLimiter = clickLimiter,
+      songOverlay = songOverlay,
+      songCardTop = songCardTop,
+      songCardSide = songCardSide,
+      songCardSize = songCardSize,
+    )
+    if (next == settings) return
+    settings = next
+    SettingsStore.save(app, next)
+    this.clickLimiter?.setLevel(next.clickLimiter)
+    refreshSongCard()
+    changed()
+  }
+
+  /** puts the song card where the settings (and [SongSpotter.sample]) now say, without waiting for the next tick */
+  fun refreshSongCard() {
+    if (!::app.isInitialized) return
+    SongSpotter.tick(app, settings, isActive)
   }
 
   // ------------------------------------------------------------------ picture access for SongSpotter
@@ -282,9 +322,10 @@ object LiveSession : ConnectChecker {
         val channels = if (settings.stereo) 2 else 1
         val activity = GameActivity(settings.sampleRate, channels)
         gameActivity = activity
-        m.setAudioEffect(
-          MicEffects(activity, settings.clickLimiter.params?.let { ClickLimiter(settings.sampleRate, channels, it) }),
-        )
+        // always in the path: it passes sound untouched until a strength is chosen, which can happen mid-broadcast
+        val limiter = ClickLimiter(settings.sampleRate, channels, settings.clickLimiter)
+        clickLimiter = limiter
+        m.setAudioEffect(MicEffects(activity, limiter))
         if (source != wanted) message("마이크 모드를 ${MicMode.labelOf(source)}(으)로 대체했습니다")
         return true
       }

@@ -316,6 +316,7 @@ class SettingsActivity : AppCompatActivity() {
       return
     }
 
+    val stored = SettingsStore.load(this)
     val settings = StreamSettings(
       streamMode = selectedStreamMode(),
       serverUrl = server,
@@ -353,6 +354,10 @@ class SettingsActivity : AppCompatActivity() {
       showChat = swShowChat.isChecked,
       songSpotting = swSongSpotting.isChecked,
       songOverlay = swSongSpotting.isChecked && swSongOverlay.isChecked,
+      // set on the live screen (조정), not here: keep them
+      songCardTop = stored.songCardTop,
+      songCardSide = stored.songCardSide,
+      songCardSize = stored.songCardSize,
     )
     SettingsStore.save(this, settings)
     UploadConfig.saveDrafts(this, upServer.text.toString().trim().trimEnd('/'), upDevice.text.toString().trim())

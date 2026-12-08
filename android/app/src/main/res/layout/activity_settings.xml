@@ -445,10 +445,10 @@
           android:layout_width="match_parent"
           android:layout_height="wrap_content"
           android:layout_marginTop="@dimen/crl_space_4"
-          android:text="방송 화면에 곡명 얹기" />
+          android:text="방송 화면에 곡 카드 얹기" />
       <TextView style="@style/Crl.Text.Helper" android:layout_width="wrap_content"
           android:layout_height="wrap_content"
-          android:text="읽은 곡명을 방송 영상 왼쪽 아래에 띄웁니다. 녹화본에도 같이 들어갑니다. 끄면 이 폰 화면에만 보입니다" />
+          android:text="읽은 곡을 자켓, 난이도, 레벨이 든 곡 카드로 방송 영상에 띄웁니다. 녹화본에도 같이 들어갑니다. 끄면 이 폰 화면에만 보입니다. 카드 위치와 크기는 방송 화면의 조정에서 방송 중에도 바꿀 수 있습니다. 자켓은 업로드 서버에 연결돼 있어야 나옵니다" />
     </LinearLayout>
 
     <!-- ===== 마이크 ===== -->
