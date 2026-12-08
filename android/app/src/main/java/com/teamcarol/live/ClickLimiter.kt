@@ -24,10 +24,11 @@ import kotlin.math.sqrt
  *  - [Params.floorDb]: nothing below floor + margin is touched (room noise, talking between songs)
  *
  * Runs on RootEncoder's microphone thread for every buffer, so it allocates nothing per call.
- * tools/click-limiter.mjs is a line-by-line port used to tune [Level] presets on real recordings;
- * change both together.
+ * tools/click-limiter.mjs is a line-by-line port of the processing at one fixed level, used to tune the
+ * [Level] presets on real recordings; change both together. Changing the level while it runs ([setLevel])
+ * is only here: the numbers of each level are the same as when it is fixed.
  */
-class ClickLimiter(sampleRate: Int, private val channels: Int, private val p: Params) : CustomAudioEffect() {
+class ClickLimiter(private val sampleRate: Int, private val channels: Int, level: Level) : CustomAudioEffect() {
 
   data class Params(
     /** how far above the 1 s median a peak may go before it is pressed */
@@ -56,25 +57,50 @@ class ClickLimiter(sampleRate: Int, private val channels: Int, private val p: Pa
     }
   }
 
+  /** everything that follows from the level, swapped as a whole so the mic thread never sees half a change */
+  private class Tuning(sampleRate: Int, p: Params) {
+    val marginDb = p.marginDb
+    val kneeDb = p.kneeDb
+    val floorDb = p.floorDb
+    val release = exp(-1.0 / (sampleRate * p.releaseMs / 1000.0)).toFloat()
+    val makeup = 10f.pow(p.makeupDb / 20f)
+    val ceiling = 10f.pow(p.ceilingDb / 20f)
+    val slope = 1f / p.ratio - 1f
+  }
+
+  @Volatile private var tuning = Tuning(sampleRate, level.params ?: BYPASS)
+
+  /**
+   * False until a level other than 끔 is asked for: until then buffers pass untouched, exactly as without a
+   * limiter. Once on it stays in the path (끔 then means "press nothing"), so later changes do not shift the
+   * sound by the lookahead again.
+   */
+  @Volatile private var engaged = level.params != null
+
+  /** Changes the strength while the microphone runs (the live screen's 조정). Safe from any thread. */
+  fun setLevel(level: Level) {
+    tuning = Tuning(sampleRate, level.params ?: BYPASS)
+    if (level.params != null) engaged = true
+  }
+
   private val look = max(1, sampleRate * LOOKAHEAD_MS / 1000)
   private val delay = FloatArray(look * channels)
   private val frame = FloatArray(channels)
   private var pos = 0
 
   private val attack = exp(-1.0 / (sampleRate * ATTACK_MS / 1000.0)).toFloat()
-  private val release = exp(-1.0 / (sampleRate * p.releaseMs / 1000.0)).toFloat()
-  private val makeup = dbToLin(p.makeupDb)
-  private val ceiling = dbToLin(p.ceilingDb)
-  private val slope = 1f / p.ratio - 1f
+  /** per-sample step of the makeup towards a new level (about 30 ms), so a change does not click */
+  private val makeupStep = 1f - exp(-1.0 / (sampleRate * MAKEUP_RAMP_MS / 1000.0)).toFloat()
+  private var makeup = tuning.makeup
 
   // median loudness of the last second, from 10 ms RMS blocks
   private val blockFrames = max(1, sampleRate * BLOCK_MS / 1000)
-  private val history = FloatArray(HISTORY_BLOCKS) { p.floorDb }
+  private val history = FloatArray(HISTORY_BLOCKS) { tuning.floorDb }
   private val sorted = FloatArray(HISTORY_BLOCKS)
   private var historyPos = 0
   private var blockSum = 0.0
   private var blockCount = 0
-  private var reference = p.floorDb
+  private var reference = tuning.floorDb
 
   /** detector envelope (linear peak), held for the lookahead then released */
   private var env = 0f
@@ -83,6 +109,10 @@ class ClickLimiter(sampleRate: Int, private val channels: Int, private val p: Pa
   private var gain = 1f
 
   override fun process(pcmBuffer: ByteArray): ByteArray {
+    if (!engaged) return pcmBuffer
+    val t = tuning
+    val release = t.release
+    val ceiling = t.ceiling
     val frames = pcmBuffer.size / (2 * channels)
     for (f in 0 until frames) {
       val base = f * channels * 2
@@ -94,7 +124,11 @@ class ClickLimiter(sampleRate: Int, private val channels: Int, private val p: Pa
         peak = max(peak, abs(s))
         blockSum += (s * s).toDouble()
       }
-      if (++blockCount == blockFrames) endBlock()
+      if (++blockCount == blockFrames) endBlock(t)
+      if (makeup != t.makeup) {
+        makeup += (t.makeup - makeup) * makeupStep
+        if (abs(makeup - t.makeup) < 1e-4f) makeup = t.makeup
+      }
 
       if (peak >= env) {
         env = peak
@@ -105,7 +139,7 @@ class ClickLimiter(sampleRate: Int, private val channels: Int, private val p: Pa
         env = peak + release * (env - peak)
       }
 
-      val target = min(curve(env), if (env * makeup > ceiling) ceiling / (env * makeup) else 1f)
+      val target = min(curve(t, env), if (env * makeup > ceiling) ceiling / (env * makeup) else 1f)
       gain = if (target < gain) target + attack * (gain - target) else target
 
       val g = gain * makeup
@@ -123,22 +157,23 @@ class ClickLimiter(sampleRate: Int, private val channels: Int, private val p: Pa
     return pcmBuffer
   }
 
-  private fun endBlock() {
+  private fun endBlock(t: Tuning) {
     val rms = sqrt(blockSum / (blockCount * channels))
     history[historyPos] = if (rms > 1e-6) (20.0 * log10(rms)).toFloat() else -120f
     historyPos = if (historyPos + 1 == HISTORY_BLOCKS) 0 else historyPos + 1
     history.copyInto(sorted)
     sorted.sort()
-    reference = max(sorted[HISTORY_BLOCKS / 2], p.floorDb)
+    reference = max(sorted[HISTORY_BLOCKS / 2], t.floorDb)
     blockSum = 0.0
     blockCount = 0
   }
 
   /** compressor gain (linear) for a detector level, soft knee around reference + margin */
-  private fun curve(level: Float): Float {
-    if (level <= 1e-6f) return 1f
-    val over = 20f * log10(level) - (reference + p.marginDb)
-    val knee = p.kneeDb
+  private fun curve(t: Tuning, level: Float): Float {
+    if (level <= 1e-6f || t.slope == 0f) return 1f
+    val over = 20f * log10(level) - (reference + t.marginDb)
+    val knee = t.kneeDb
+    val slope = t.slope
     val grDb = when {
       2f * over < -knee -> return 1f
       2f * abs(over) <= knee -> slope * (over + knee / 2f).pow(2) / (2f * knee)
@@ -150,6 +185,9 @@ class ClickLimiter(sampleRate: Int, private val channels: Int, private val p: Pa
   private fun dbToLin(db: Float) = 10f.pow(db / 20f)
 
   private companion object {
+    /** 끔 after the limiter has been in use: nothing pressed, nothing lifted, full scale allowed */
+    val BYPASS = Params(marginDb = 0f, ratio = 1f, makeupDb = 0f, ceilingDb = 0f)
+    const val MAKEUP_RAMP_MS = 30
     const val LOOKAHEAD_MS = 2
     const val ATTACK_MS = 0.4
     const val BLOCK_MS = 10

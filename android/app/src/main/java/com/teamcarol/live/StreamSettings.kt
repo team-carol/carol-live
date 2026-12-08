@@ -29,6 +29,12 @@ enum class StreamMode {
   ACCOUNT,
 }
 
+/** which side of the picture the song card is on */
+enum class CardSide { LEFT, CENTER, RIGHT }
+
+/** width of the song card, as a part of the picture's short side */
+enum class CardSize(val fraction: Float) { SMALL(0.6f), NORMAL(0.78f), LARGE(0.96f) }
+
 data class StreamSettings(
   val streamMode: StreamMode = StreamMode.KEY,
   val serverUrl: String = DEFAULT_SERVER,
@@ -56,6 +62,10 @@ data class StreamSettings(
   val songSpotting: Boolean = false,
   /** put the recognized title on the stream itself (it ends up in the recording too) */
   val songOverlay: Boolean = false,
+  /** where that card goes and how large it is; these and [clickLimiter] can be changed while live ([LiveSession.adjust]) */
+  val songCardTop: Boolean = true,
+  val songCardSide: CardSide = CardSide.LEFT,
+  val songCardSize: CardSize = CardSize.NORMAL,
 ) {
   val hasKey: Boolean get() = streamKey.isNotBlank()
 
@@ -106,6 +116,9 @@ object SettingsStore {
       clickLimiter = ClickLimiter.Level.of(p.getString("clickLimiter", null)),
       songSpotting = p.getBoolean("songSpotting", d.songSpotting),
       songOverlay = p.getBoolean("songOverlay", d.songOverlay),
+      songCardTop = p.getBoolean("songCardTop", d.songCardTop),
+      songCardSide = enumOr(p.getString("songCardSide", null), d.songCardSide),
+      songCardSize = enumOr(p.getString("songCardSize", null), d.songCardSize),
     )
   }
 
@@ -131,6 +144,9 @@ object SettingsStore {
       .putString("clickLimiter", s.clickLimiter.name)
       .putBoolean("songSpotting", s.songSpotting)
       .putBoolean("songOverlay", s.songOverlay)
+      .putBoolean("songCardTop", s.songCardTop)
+      .putString("songCardSide", s.songCardSide.name)
+      .putString("songCardSize", s.songCardSize.name)
       .apply()
   }
 

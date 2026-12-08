@@ -289,6 +289,30 @@ internal object Api {
     return read(conn)
   }
 
+  /** a small binary answer (an image); refused when it is longer than [max] bytes */
+  fun getBytes(paired: UploadConfig.Paired, path: String, max: Int): ByteArray {
+    val conn = open(paired, "GET", path)
+    try {
+      conn.setRequestProperty("Accept", "*/*")
+      conn.readTimeout = 20_000
+      val code = conn.responseCode
+      if (code !in 200..299) throw HttpError(code, "HTTP $code")
+      val out = java.io.ByteArrayOutputStream()
+      conn.inputStream.use { input ->
+        val buf = ByteArray(16 * 1024)
+        while (true) {
+          val n = input.read(buf)
+          if (n < 0) break
+          out.write(buf, 0, n)
+          if (out.size() > max) throw IOException("응답이 너무 큽니다")
+        }
+      }
+      return out.toByteArray()
+    } finally {
+      conn.disconnect()
+    }
+  }
+
   private fun open(paired: UploadConfig.Paired, method: String, path: String): HttpURLConnection =
     (URL(paired.server.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
       requestMethod = method

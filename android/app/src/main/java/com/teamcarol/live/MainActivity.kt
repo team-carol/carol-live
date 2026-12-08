@@ -24,6 +24,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -57,6 +58,16 @@ class MainActivity : AppCompatActivity(), LiveSession.Listener {
   private lateinit var txtExposure: TextView
   private lateinit var btnGoLive: Button
   private lateinit var btnSettings: Button
+  private lateinit var tunePanel: View
+  private lateinit var tuneCardBox: View
+  private lateinit var tuneNote: TextView
+  private lateinit var tuneLimiter: RadioGroup
+  private lateinit var tuneCard: RadioGroup
+  private lateinit var tuneCardTop: RadioGroup
+  private lateinit var tuneCardSide: RadioGroup
+  private lateinit var tuneCardSize: RadioGroup
+  /** true while the panel's tabs are being set from the settings, so that is not taken for a tap */
+  private var fillingTune = false
   private lateinit var btnMute: Button
   private lateinit var btnRecord: Button
   private lateinit var btnUpdate: Button
@@ -179,6 +190,8 @@ class MainActivity : AppCompatActivity(), LiveSession.Listener {
   override fun onStop() {
     super.onStop()
     visible = false
+    // the example card must not stay in the picture when nobody is looking at the panel
+    showTune(false)
     if (session.listener === this) session.listener = null
     YouTubeChat.listener = null
     // screen off / app in background: stop spending chat quota (the stream keeps going)
@@ -229,6 +242,14 @@ class MainActivity : AppCompatActivity(), LiveSession.Listener {
     txtExposure = findViewById(R.id.txt_exposure)
     btnGoLive = findViewById(R.id.btn_go_live)
     btnSettings = findViewById(R.id.btn_settings)
+    tunePanel = findViewById(R.id.tune_panel)
+    tuneCardBox = findViewById(R.id.tune_card_box)
+    tuneNote = findViewById(R.id.tune_note)
+    tuneLimiter = findViewById(R.id.tune_limiter)
+    tuneCard = findViewById(R.id.tune_card)
+    tuneCardTop = findViewById(R.id.tune_card_top)
+    tuneCardSide = findViewById(R.id.tune_card_side)
+    tuneCardSize = findViewById(R.id.tune_card_size)
     btnMute = findViewById(R.id.btn_mute)
     btnRecord = findViewById(R.id.btn_record)
     btnUpdate = findViewById(R.id.btn_update)
@@ -276,6 +297,9 @@ class MainActivity : AppCompatActivity(), LiveSession.Listener {
       }
     }
     btnSettings.setOnClickListener { openSettings() }
+    findViewById<Button>(R.id.btn_tune).setOnClickListener { showTune(tunePanel.visibility != View.VISIBLE) }
+    val tuned = RadioGroup.OnCheckedChangeListener { _, _ -> if (!fillingTune) applyTune() }
+    for (group in listOf(tuneLimiter, tuneCard, tuneCardTop, tuneCardSide, tuneCardSize)) group.setOnCheckedChangeListener(tuned)
     btnUpdate.setOnClickListener { newRelease?.let { UpdateDialog.show(this, it) } }
     btnRecord.setOnClickListener { session.toggleRecording() }
     btnMute.setOnClickListener { session.toggleMute() }
@@ -331,6 +355,76 @@ class MainActivity : AppCompatActivity(), LiveSession.Listener {
       .setPositiveButton("종료") { _, _ -> session.stopAll() }
       .setNegativeButton("취소", null)
       .show()
+  }
+
+  // ---------------------------------------------------------------- 조정 (works while live)
+
+  private fun showTune(show: Boolean) {
+    if (!::tunePanel.isInitialized) return
+    if (show) fillTune()
+    tunePanel.visibility = if (show) View.VISIBLE else View.GONE
+    // an example card while the panel is open and no song is on, to see where it goes
+    if (SongSpotter.sample != show) {
+      SongSpotter.sample = show
+      session.refreshSongCard()
+    }
+  }
+
+  private fun fillTune() {
+    val s = session.settings
+    fillingTune = true
+    tuneLimiter.check(
+      when (s.clickLimiter) {
+        ClickLimiter.Level.OFF -> R.id.tune_limiter_off
+        ClickLimiter.Level.LIGHT -> R.id.tune_limiter_light
+        ClickLimiter.Level.STRONG -> R.id.tune_limiter_strong
+      },
+    )
+    tuneCard.check(if (s.songOverlay) R.id.tune_card_on else R.id.tune_card_off)
+    tuneCardTop.check(if (s.songCardTop) R.id.tune_card_up else R.id.tune_card_down)
+    tuneCardSide.check(
+      when (s.songCardSide) {
+        CardSide.LEFT -> R.id.tune_card_left
+        CardSide.CENTER -> R.id.tune_card_center
+        CardSide.RIGHT -> R.id.tune_card_right
+      },
+    )
+    tuneCardSize.check(
+      when (s.songCardSize) {
+        CardSize.SMALL -> R.id.tune_card_small
+        CardSize.NORMAL -> R.id.tune_card_normal
+        CardSize.LARGE -> R.id.tune_card_large
+      },
+    )
+    fillingTune = false
+    // the card belongs to the song readout, which is switched on in settings (not while live)
+    tuneCardBox.visibility = if (s.songSpotting) View.VISIBLE else View.GONE
+    tuneNote.text = when {
+      !s.songSpotting -> "곡 카드는 설정에서 곡 인식을 켜면 쓸 수 있습니다. 바꾼 내용은 바로 적용됩니다"
+      else -> "바꾼 내용은 방송 중에도 바로 적용됩니다. 곡이 없을 때는 이 창이 열려 있는 동안 예시 카드가 방송 화면에 보입니다"
+    }
+  }
+
+  private fun applyTune() {
+    session.adjust(
+      clickLimiter = when (tuneLimiter.checkedRadioButtonId) {
+        R.id.tune_limiter_light -> ClickLimiter.Level.LIGHT
+        R.id.tune_limiter_strong -> ClickLimiter.Level.STRONG
+        else -> ClickLimiter.Level.OFF
+      },
+      songOverlay = tuneCard.checkedRadioButtonId == R.id.tune_card_on,
+      songCardTop = tuneCardTop.checkedRadioButtonId != R.id.tune_card_down,
+      songCardSide = when (tuneCardSide.checkedRadioButtonId) {
+        R.id.tune_card_center -> CardSide.CENTER
+        R.id.tune_card_right -> CardSide.RIGHT
+        else -> CardSide.LEFT
+      },
+      songCardSize = when (tuneCardSize.checkedRadioButtonId) {
+        R.id.tune_card_small -> CardSize.SMALL
+        R.id.tune_card_large -> CardSize.LARGE
+        else -> CardSize.NORMAL
+      },
+    )
   }
 
   private fun openSettings() {
@@ -403,8 +497,9 @@ class MainActivity : AppCompatActivity(), LiveSession.Listener {
     val hot = if (phone.thermal >= PowerManager.THERMAL_STATUS_MODERATE) " · ${PhoneStatus.thermalLabel(phone.thermal)}" else ""
     txtVideoMeta.text = "${s.activeResolution.label}${settings.fps} · 목표 ${settings.videoBitrateKbps / 1000.0}M$ae$hot"
     val muted = if (s.isMuted) " · 음소거" else ""
+    val pressed = if (settings.clickLimiter == ClickLimiter.Level.OFF) "" else " · 버튼 소리 줄이기 ${settings.clickLimiter.label}"
     txtAudioMeta.text = "${s.micLabel} · ${MicMode.labelOf(s.activeMicSource)} · " +
-      "${settings.sampleRate / 1000.0}kHz ${settings.audioBitrateKbps}k$muted"
+      "${settings.sampleRate / 1000.0}kHz ${settings.audioBitrateKbps}k$pressed$muted"
 
     val free = Recordings.freeBytes()
     val pending = UploadQueue.pendingCount(this)

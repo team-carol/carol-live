@@ -503,6 +503,8 @@ const MAIMAI_IMG_MAX_BYTES = 2 * 1024 * 1024;
 
 app.get("/api/maimai/img/:dir{[A-Za-z]+}/:file", requireUser, (c) => maimaiImage(c, `${c.req.param("dir")}/${c.req.param("file")}`));
 app.get("/api/maimai/img/:file", requireUser, (c) => maimaiImage(c, c.req.param("file")));
+// the phone only draws jackets (the song card on the stream), so only those pass with a device token
+app.get("/api/device/maimai/img/Music/:file", requireDevice, (c) => maimaiImage(c, `Music/${c.req.param("file")}`));
 
 async function maimaiImage(c: Ctx, path: string): Promise<Response> {
   if (!MAIMAI_IMG_PATH.test(path)) return c.json({ error: "not found" }, 404);
